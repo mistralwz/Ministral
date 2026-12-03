@@ -27,6 +27,32 @@ const saveAuth = (user, auth, resetFailures = false) => {
     return true;
 };
 
+const hoursSince = ms => ms ? `${Math.floor((Date.now() - ms) / 3600000)}h` : "unknown";
+
+// Login facts for working out why Riot ends some sessions within a day while
+// others last for months. Only non-identifying claims from the access token:
+// never tokens, PUUIDs or login country.
+const describeLogin = user => {
+    const claims = decodeToken(user?.auth?.rso) ?? {};
+    const amr = Array.isArray(claims.amr) && claims.amr.length ? claims.amr.join("+") : null;
+    return [
+        `region=${user?.region ?? "unknown"}`,
+        `cluster=${claims.pp?.c ?? "unknown"}`,
+        `platform=${claims.plt?.id ?? "unknown"}`,
+        `amr=${amr ?? "unknown"}`,
+        `acr=${claims.acr ?? "unknown"}`,
+        `accounts=${getUserFromDb(user?.id)?.accounts?.length ?? "unknown"}`
+    ].join(" ");
+};
+
+// refresh_count only exists on logins made after it was introduced, so an
+// older login reports "unknown" instead of an undercount.
+const describeRefreshHistory = auth => {
+    const count = auth.refresh_count;
+    const lastGood = auth.last_refresh_at ? `${hoursSince(auth.last_refresh_at)} ago` : count === 0 ? "never" : "unknown";
+    return `last good refresh ${lastGood}; refreshes since login ${count ?? "unknown"}`;
+};
+
 export class User {
     constructor({ id, puuid, auth, alerts = [], username, region, authFailures, lastFetchedData, lastNoticeSeen, lastSawEasterEgg }) {
         this.id = id;
@@ -242,9 +268,12 @@ export const refreshToken = async (id, account = null, { force = false } = {}) =
                 if (refreshRes.invalidToken) {
                     const freshUser = getUser(user);
                     if (JSON.stringify(freshUser?.auth) !== JSON.stringify(user.auth)) return currentAuthResult(user);
-                    const age = user.auth.refresh_token_obtained
-                        ? `${Math.floor((Date.now() - user.auth.refresh_token_obtained) / 3600000)}h` : 'unknown';
-                    console.error(`[refreshToken] User ${user.id}: OAuth ${refreshRes.errorCode} (HTTP ${refreshRes.statusCode}); refresh token age ${age}`);
+                    // Log before deleteUserAuth: these facts are gone once auth is cleared.
+                    const description = refreshRes.errorDescription
+                        ? `; error_description=${JSON.stringify(refreshRes.errorDescription)}` : "";
+                    console.error(`[refreshToken] User ${user.id}: OAuth ${refreshRes.errorCode} (HTTP ${refreshRes.statusCode}); `
+                        + `refresh token age ${hoursSince(user.auth.refresh_token_obtained)}; ${describeRefreshHistory(user.auth)}; `
+                        + `${describeLogin(user)}${description}`);
                     if (!deleteUserAuth(user)) return currentAuthResult(user);
                     return { success: false, authFailure: true };
                 }
@@ -253,7 +282,8 @@ export const refreshToken = async (id, account = null, { force = false } = {}) =
             }
 
             const tokenData = refreshRes.tokenData;
-            const auth = { ...user.auth, rso: tokenData.access_token };
+            const auth = { ...user.auth, rso: tokenData.access_token, last_refresh_at: Date.now() };
+            if (auth.refresh_count !== undefined) auth.refresh_count++;
             if (tokenData.id_token) auth.idt = tokenData.id_token;
             if (tokenData.refresh_token && tokenData.refresh_token !== auth.refresh_token) {
                 auth.refresh_token = tokenData.refresh_token;
@@ -386,7 +416,11 @@ export const refreshWithRefreshToken = async (refreshToken, userAgent = null) =>
 
             const errJson = safeJson(req.body);
             const invalidToken = [400, 401].includes(req.statusCode) && ["invalid_grant", "bad_claims"].includes(errJson?.error);
-            return { success: false, invalidToken, errorCode: invalidToken ? errJson.error : null, statusCode: req.statusCode };
+            return {
+                success: false, invalidToken, statusCode: req.statusCode,
+                errorCode: invalidToken ? errJson.error : null,
+                errorDescription: invalidToken ? errJson.error_description || null : null
+            };
         }
 
         const json = safeJson(req.body);
@@ -421,7 +455,8 @@ export const redeemWebAuthUrl = async (id, callbackUrl) => {
             rso: rso,
             idt: idt,
             refresh_token: refresh_token || null,
-            refresh_token_obtained: refresh_token ? Date.now() : null
+            refresh_token_obtained: refresh_token ? Date.now() : null,
+            refresh_count: 0
         };
 
         user.puuid = decodeToken(rso).sub;
@@ -450,6 +485,12 @@ export const redeemWebAuthUrl = async (id, callbackUrl) => {
         user.authFailures = 0;
 
         addUser(user);
+
+        // stderr, like the refresh failure line, so logins and logouts land in the
+        // same log; unlike console.error it is not posted to the log channel.
+        const previous = !existingAccount ? "new"
+            : existingAccount.auth?.refresh_token ? `active previous_age=${hoursSince(existingAccount.auth.refresh_token_obtained)}` : "logged-out";
+        console.warn(`[login] User ${id}: Riot login saved; previous=${previous}; ${describeLogin(user)}`);
 
         return { success: true, username: user.username };
     } catch (e) {
