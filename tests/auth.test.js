@@ -7,7 +7,7 @@ import { setRiotVersionData, getRiotVersionData, fetch } from "../misc/util.js";
 import { noteRateLimit } from "../misc/rateLimit.js";
 import { initUserDatabase, closeUserDatabase, saveUserToDb, acquireRefreshLock, releaseRefreshLock } from "../misc/userDatabase.js";
 import { saveUser, switchAccount } from "../valorant/accountSwitcher.js";
-import { getUser, authUser, refreshToken, handleBadClaims, deleteUserAuth } from "../valorant/auth.js";
+import { getUser, authUser, refreshToken, handleBadClaims, deleteUserAuth, redeemWebAuthUrl } from "../valorant/auth.js";
 
 const jwt = (seconds = 3600) => `x.${Buffer.from(JSON.stringify({ sub: "test-puuid", exp: Math.floor(Date.now() / 1000) + seconds })).toString("base64url")}.y`;
 const seed = (auth = { rso: jwt(-10), ent: "old-ent", refresh_token: "refresh-1" }) => {
@@ -309,5 +309,79 @@ test("HTTP deadline aborts a stalled authentication request", async t => {
         await assert.rejects(fetch("https://auth.riotgames.com/token", { timeoutMs: 10 }), { code: "ETIMEDOUT" });
         assert.equal(destroyed, true);
     } finally { clearTimeout(keepAlive); }
+});
+
+// An access token carrying the login claims Riot puts in real ones.
+const loginJwt = (seconds = 3600) => `x.${Buffer.from(JSON.stringify({
+    sub: "test-puuid", exp: Math.floor(Date.now() / 1000) + seconds,
+    amr: ["password", "mfa"], acr: "urn:riot:gold", plt: { dev: "unknown", id: "web" }, pp: { c: "eu" }
+})).toString("base64url")}.y`;
+const HOUR = 3600000;
+
+test("a successful refresh records when it happened and counts refreshes since login", async t => {
+    seed({ rso: jwt(-10), ent: "old-ent", refresh_token: "refresh-1", refresh_count: 2 });
+    mockRiot(t, ({ url }) => url.endsWith("/token")
+        ? { body: { access_token: jwt() } } : { body: { entitlements_token: "new-ent" } });
+    const before = Date.now();
+    assert.equal((await refreshToken("test-user")).success, true);
+    const { auth } = getUser("test-user");
+    assert.equal(auth.refresh_count, 3);
+    assert.ok(auth.last_refresh_at >= before && auth.last_refresh_at <= Date.now());
+});
+
+test("a login from before refresh counting is not given a misleading count", async t => {
+    seed();
+    mockRiot(t, ({ url }) => url.endsWith("/token")
+        ? { body: { access_token: jwt() } } : { body: { entitlements_token: "new-ent" } });
+    assert.equal((await refreshToken("test-user")).success, true);
+    const { auth } = getUser("test-user");
+    assert.equal(auth.refresh_count, undefined);
+    assert.ok(auth.last_refresh_at > 0);
+});
+
+test("invalid_grant logs the login context before clearing auth, without tokens", async t => {
+    const rso = loginJwt(-10);
+    seed({
+        rso, ent: "old-ent", refresh_token: "secret-refresh", refresh_count: 3,
+        refresh_token_obtained: Date.now() - 30 * HOUR - 60000, last_refresh_at: Date.now() - 5 * HOUR - 60000
+    });
+    const errors = t.mock.method(console, "error", () => {});
+    mockRiot(t, () => ({ status: 401, body: { error: "invalid_grant", error_description: "session ended" } }));
+    assert.equal((await refreshToken("test-user")).authFailure, true);
+    const line = errors.mock.calls.map(call => call.arguments.join(" ")).find(text => text.startsWith("[refreshToken] User test-user"));
+    assert.equal(line, "[refreshToken] User test-user: OAuth invalid_grant (HTTP 401); refresh token age 30h; "
+        + "last good refresh 5h ago; refreshes since login 3; region=ap cluster=eu platform=web amr=password+mfa "
+        + 'acr=urn:riot:gold accounts=1; error_description="session ended"');
+    assert.ok(!line.includes("secret-refresh") && !line.includes(rso));
+    assert.equal(getUser("test-user").auth.refresh_token, undefined);
+});
+
+test("invalid_grant before any successful refresh reports it never refreshed", async t => {
+    seed({ rso: jwt(-10), ent: "old-ent", refresh_token: "refresh-1", refresh_count: 0, refresh_token_obtained: Date.now() - 23 * HOUR - 60000 });
+    const errors = t.mock.method(console, "error", () => {});
+    mockRiot(t, () => ({ status: 401, body: { error: "invalid_grant", error_description: "" } }));
+    await refreshToken("test-user");
+    const line = errors.mock.calls.map(call => call.arguments.join(" ")).find(text => text.startsWith("[refreshToken]"));
+    assert.match(line, /refresh token age 23h; last good refresh never; refreshes since login 0; region=ap cluster=unknown platform=unknown amr=unknown acr=unknown accounts=1$/);
+});
+
+test("a web login logs its context and whether it replaced a live login", async t => {
+    seed({ rso: jwt(), ent: "old-ent", refresh_token: "old-refresh", refresh_token_obtained: Date.now() - 31 * HOUR - 60000 });
+    const warnings = t.mock.method(console, "warn", () => {});
+    t.mock.method(console, "log", () => {});
+    const rso = loginJwt();
+    const calls = mockRiot(t, ({ url }) => {
+        if (url.endsWith("/token")) return { body: { access_token: rso, id_token: "id-token", refresh_token: "new-refresh" } };
+        if (url.endsWith("/userinfo")) return { body: { sub: "test-puuid", acct: { game_name: "Test", tag_line: "000" } } };
+        return { body: { entitlements_token: "new-ent" } };
+    });
+    const result = await redeemWebAuthUrl("test-user", "http://localhost/redirect?code=one-time-code");
+    assert.equal(result.success, true);
+    assert.equal(calls[0].body.get("grant_type"), "authorization_code");
+    assert.equal(getUser("test-user").auth.refresh_count, 0);
+    const line = warnings.mock.calls.map(call => call.arguments.join(" ")).find(text => text.startsWith("[login]"));
+    assert.equal(line, "[login] User test-user: Riot login saved; previous=active previous_age=31h; "
+        + "region=ap cluster=eu platform=web amr=password+mfa acr=urn:riot:gold accounts=1");
+    assert.ok(!line.includes("new-refresh") && !line.includes(rso));
 });
 });
